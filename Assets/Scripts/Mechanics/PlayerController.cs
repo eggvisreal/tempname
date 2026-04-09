@@ -9,31 +9,33 @@ using UnityEngine.InputSystem;
 
 namespace Platformer.Mechanics
 {
-    /// <summary>
-    /// This is the main class used to implement control of the player.
-    /// It is a superset of the AnimationController class, but is inlined to allow for any kind of customisation.
-    /// </summary>
     public class PlayerController : KinematicObject
     {
         public AudioClip jumpAudio;
         public AudioClip respawnAudio;
         public AudioClip ouchAudio;
 
-        /// <summary>
-        /// Max horizontal speed of the player.
-        /// </summary>
         public float maxSpeed = 7;
-        /// <summary>
-        /// Initial jump velocity at the start of a jump.
-        /// </summary>
         public float jumpTakeOffSpeed = 7;
 
         public JumpState jumpState = JumpState.Grounded;
         private bool stopJump;
+
         /*internal new*/ public Collider2D collider2d;
         /*internal new*/ public AudioSource audioSource;
         public Health health;
         public bool controlEnabled = true;
+
+        [Header("=== CELESTE DASH ===")]
+        public float dashSpeed = 26f;
+        public float dashDuration = 0.13f;
+        public float dashCooldown = 0.75f;
+
+        private bool isDashing;
+        private float dashTimer;
+        private float cooldownTimer;
+        private bool canDash = true;
+        private Vector2 dashDir;
 
         bool jump;
         Vector2 move;
@@ -43,6 +45,7 @@ namespace Platformer.Mechanics
 
         private InputAction m_MoveAction;
         private InputAction m_JumpAction;
+        private InputAction m_DashAction;
 
         public Bounds Bounds => collider2d.bounds;
 
@@ -54,30 +57,79 @@ namespace Platformer.Mechanics
             spriteRenderer = GetComponent<SpriteRenderer>();
             animator = GetComponent<Animator>();
 
-            m_MoveAction = InputSystem.actions.FindAction("Player/Move");
-            m_JumpAction = InputSystem.actions.FindAction("Player/Jump");
-            
-            m_MoveAction.Enable();
-            m_JumpAction.Enable();
+            var playerActions = InputSystem.actions.FindActionMap("Player");
+            if (playerActions != null)
+            {
+                m_MoveAction = playerActions.FindAction("Move");
+                m_JumpAction = playerActions.FindAction("Jump");
+                m_DashAction = playerActions.FindAction("Dash");
+            }
+
+            m_MoveAction?.Enable();
+            m_JumpAction?.Enable();
+            m_DashAction?.Enable();
+        }
+
+        protected override void OnDisable()
+        {
+            m_MoveAction?.Disable();
+            m_JumpAction?.Disable();
+            m_DashAction?.Disable();
+            base.OnDisable();
         }
 
         protected override void Update()
         {
             if (controlEnabled)
             {
-                move.x = m_MoveAction.ReadValue<Vector2>().x;
-                if (jumpState == JumpState.Grounded && m_JumpAction.WasPressedThisFrame())
-                    jumpState = JumpState.PrepareToJump;
-                else if (m_JumpAction.WasReleasedThisFrame())
+                move.x = m_MoveAction?.ReadValue<Vector2>().x ?? 0f;
+
+                // === DASH ===
+                if (m_DashAction != null && m_DashAction.WasPressedThisFrame() && canDash && !isDashing)
                 {
-                    stopJump = false;
-                    Schedule<PlayerStopJump>().player = this;
+                    Vector2 aim = m_MoveAction?.ReadValue<Vector2>() ?? Vector2.right;
+
+                    if (aim.sqrMagnitude < 0.01f)
+                        aim = new Vector2(spriteRenderer.flipX ? -1f : 1f, 0f);
+
+                    dashDir = aim.normalized;
+                    isDashing = true;
+                    dashTimer = dashDuration;
+                    canDash = false;
                 }
+
+                // === JUMP (Fixed height - no early cut-off) ===
+                if (jumpState == JumpState.Grounded && m_JumpAction != null && m_JumpAction.WasPressedThisFrame())
+                {
+                    jumpState = JumpState.PrepareToJump;
+                }
+                // Removed the WasReleasedThisFrame block that caused short jumps
             }
             else
             {
                 move.x = 0;
             }
+
+            // Dash timers
+            if (isDashing)
+            {
+                dashTimer -= Time.deltaTime;
+                if (dashTimer <= 0f)
+                {
+                    isDashing = false;
+                    cooldownTimer = dashCooldown;
+                }
+            }
+            else if (cooldownTimer > 0f)
+            {
+                cooldownTimer -= Time.deltaTime;
+                if (cooldownTimer <= 0f)
+                    canDash = true;
+            }
+
+            if (IsGrounded)
+                canDash = true;
+
             UpdateJumpState();
             base.Update();
         }
@@ -90,7 +142,7 @@ namespace Platformer.Mechanics
                 case JumpState.PrepareToJump:
                     jumpState = JumpState.Jumping;
                     jump = true;
-                    stopJump = false;
+                    stopJump = false;     // Important for full height
                     break;
                 case JumpState.Jumping:
                     if (!IsGrounded)
@@ -114,19 +166,20 @@ namespace Platformer.Mechanics
 
         protected override void ComputeVelocity()
         {
+            // Dash boost on top of normal movement
+            if (isDashing)
+            {
+                velocity += dashDir * dashSpeed * 30f * Time.deltaTime;
+            }
+
+            // Fixed full-height jump
             if (jump && IsGrounded)
             {
                 velocity.y = jumpTakeOffSpeed * model.jumpModifier;
                 jump = false;
             }
-            else if (stopJump)
-            {
-                stopJump = false;
-                if (velocity.y > 0)
-                {
-                    velocity.y = velocity.y * model.jumpDeceleration;
-                }
-            }
+
+            // Removed the stopJump / early cut-off logic completely
 
             if (move.x > 0.01f)
                 spriteRenderer.flipX = false;
@@ -136,7 +189,9 @@ namespace Platformer.Mechanics
             animator.SetBool("grounded", IsGrounded);
             animator.SetFloat("velocityX", Mathf.Abs(velocity.x) / maxSpeed);
 
-            targetVelocity = move * maxSpeed;
+            targetVelocity.x = move.x * maxSpeed;
+
+            base.ComputeVelocity();   // Restores gravity + falling
         }
 
         public enum JumpState
